@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { saveInspection } from "@/utils/inspectionHistory";
 import {
   optimizeImageForInference,
@@ -92,15 +92,105 @@ const API_BASE =
   (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, "") ||
   "http://127.0.0.1:8000";
 
+const REQUEST_TIMEOUT_MS = 180_000;
+const HEALTH_CHECK_TIMEOUT_MS = 15_000;
+
+interface AnalysisTimings {
+  clientPrepMs: number;
+  roundTripMs: number;
+  serverDecodeMs?: number;
+  serverInferenceMs?: number;
+  serverPostprocessMs?: number;
+  serverTotalMs?: number;
+}
+
+type BackendHealthStatus = "idle" | "checking" | "ready" | "waking" | "offline";
+
 export const DamageAnalyzer: React.FC<DamageAnalyzerProps> = ({
   imageFile,
 }) => {
+  const [backendStatus, setBackendStatus] = useState<BackendHealthStatus>("idle");
+  const prewarmInFlightRef = useRef(false);
+
+  // Non-blocking background pre-warm for cold cloud instances (Render Free Tier)
+  useEffect(() => {
+    if (backendStatus === "ready" || prewarmInFlightRef.current) return;
+    prewarmInFlightRef.current = true;
+
+    let cancelled = false;
+    const healthController = new AbortController();
+    const timer = window.setTimeout(() => healthController.abort(), HEALTH_CHECK_TIMEOUT_MS);
+
+    fetch(`${API_BASE}/healthz`, {
+      method: "GET",
+      signal: healthController.signal,
+    })
+      .then(async (res) => {
+        if (cancelled) return;
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          setBackendStatus(data?.modelReady === false ? "waking" : "ready");
+        } else {
+          setBackendStatus("waking");
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof Error && err.name === "AbortError") {
+          setBackendStatus("waking");
+        } else {
+          setBackendStatus("offline");
+        }
+      })
+      .finally(() => {
+        window.clearTimeout(timer);
+        prewarmInFlightRef.current = false;
+      });
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      healthController.abort();
+      prewarmInFlightRef.current = false;
+    };
+  }, [imageFile, backendStatus]);
+
+  const fileKey = imageFile
+    ? `${imageFile.name}:${imageFile.size}:${imageFile.lastModified}`
+    : "empty";
+
+  return (
+    <DamageAnalyzerContent
+      key={fileKey}
+      imageFile={imageFile}
+      backendStatus={backendStatus}
+      onBackendReady={() => setBackendStatus("ready")}
+    />
+  );
+};
+
+interface DamageAnalyzerContentProps {
+  imageFile: File | null;
+  backendStatus: BackendHealthStatus;
+  onBackendReady: () => void;
+}
+
+const DamageAnalyzerContent: React.FC<DamageAnalyzerContentProps> = ({
+  imageFile,
+  backendStatus,
+  onBackendReady,
+}) => {
   const [isScanning, setIsScanning] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [stageIndex, setStageIndex] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [showBoundingBoxes, setShowBoundingBoxes] = useState(true);
   const [optMeta, setOptMeta] = useState<ImageOptimizationMeta | null>(null);
+  const [timingMeta, setTimingMeta] = useState<AnalysisTimings | null>(null);
+
+  const activeControllerRef = useRef<AbortController | null>(null);
+  const abortReasonRef = useRef<"timeout" | "cancelled" | "reset" | null>(null);
 
   // Real backend detections
   const [detections, setDetections] = useState<DetectionItem[]>([]);
@@ -127,32 +217,52 @@ export const DamageAnalyzer: React.FC<DamageAnalyzerProps> = ({
     };
   }, [previewUrl]);
 
-  // Reset state on new file upload
+  // Cancel any in-flight request cleanly on unmount or image switch
   useEffect(() => {
-    setIsScanning(false);
-    setProgress(0);
-    setStageIndex(0);
-    setAnalysisResult(null);
-    setDetections([]);
-    setError(null);
-    setOptMeta(null);
-  }, [imageFile]);
+    return () => {
+      if (activeControllerRef.current) {
+        abortReasonRef.current = "reset";
+        activeControllerRef.current.abort();
+        activeControllerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCancelAnalysis = () => {
+    if (!activeControllerRef.current) return;
+    abortReasonRef.current = "cancelled";
+    activeControllerRef.current.abort();
+  };
 
   const handleStartAnalysis = async () => {
     if (!imageFile || isScanning) return;
 
+    // Abort any stray previous controller before issuing a new request
+    if (activeControllerRef.current) {
+      abortReasonRef.current = "reset";
+      activeControllerRef.current.abort();
+    }
+
+    const controller = new AbortController();
+    activeControllerRef.current = controller;
+    abortReasonRef.current = null;
+
     setIsScanning(true);
     setProgress(0);
+    setElapsedSeconds(0);
     setStageIndex(0);
     setAnalysisResult(null);
     setDetections([]);
     setError(null);
+    setTimingMeta(null);
 
-    // Visual progress animation
-    const progressTimer = setInterval(() => {
+    const requestStart = performance.now();
+
+    // Visual progress animation (caps cleanly at 92% until server responds)
+    const progressTimer = window.setInterval(() => {
       setProgress((prev) => {
         if (prev >= 92) return prev;
-        const next = prev + 5;
+        const next = prev + 4;
         setStageIndex(
           Math.min(
             Math.floor((next / 100) * AI_STAGES.length),
@@ -161,37 +271,80 @@ export const DamageAnalyzer: React.FC<DamageAnalyzerProps> = ({
         );
         return next;
       });
-    }, 100);
+    }, 150);
+
+    const elapsedTimer = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((performance.now() - requestStart) / 1000));
+    }, 1000);
+
+    const timeoutHandle = window.setTimeout(() => {
+      abortReasonRef.current = "timeout";
+      controller.abort();
+    }, REQUEST_TIMEOUT_MS);
 
     try {
-      // 1. Optimize image client-side to prevent cloud container memory swapping
+      // 1. Optimize image client-side to minimize payload & prevent cloud memory paging
       const { file: uploadFile, meta: optimizationMeta } =
         await optimizeImageForInference(imageFile, 1280, 0.85);
+
+      if (controller.signal.aborted || activeControllerRef.current !== controller) {
+        return;
+      }
+
       setOptMeta(optimizationMeta);
 
+      // Build FormData cleanly without manually setting multipart Content-Type boundary
       const formData = new FormData();
       formData.append("file", uploadFile);
 
-      // Invoke real YOLO backend endpoint
+      const fetchStart = performance.now();
       const response = await fetch(`${API_BASE}/predict`, {
         method: "POST",
         body: formData,
+        signal: controller.signal,
       });
+      const roundTripMs = Math.round(performance.now() - fetchStart);
 
-      clearInterval(progressTimer);
+      if (controller.signal.aborted || activeControllerRef.current !== controller) {
+        return;
+      }
 
       if (!response.ok) {
-        throw new Error(
-          `Backend returned error ${response.status}: ${response.statusText}`
-        );
+        const errPayload = await response.json().catch(() => null);
+        const detail =
+          errPayload && typeof errPayload.detail === "string"
+            ? errPayload.detail
+            : response.statusText || `HTTP ${response.status}`;
+        throw new Error(`Backend error (${response.status}): ${detail}`);
       }
 
       const data = await response.json();
+      onBackendReady();
+
+      const timings: AnalysisTimings = {
+        clientPrepMs: optimizationMeta.durationMs,
+        roundTripMs,
+        serverDecodeMs: data.timings?.decodeMs,
+        serverInferenceMs: data.timings?.inferenceMs,
+        serverPostprocessMs: data.timings?.postprocessMs,
+        serverTotalMs: data.timings?.totalMs,
+      };
+      setTimingMeta(timings);
+
+      console.info(
+        `[Sentinel AI Prediction] roundTrip=${roundTripMs}ms, ` +
+          `serverTotal=${timings.serverTotalMs ?? "n/a"}ms ` +
+          `(decode=${timings.serverDecodeMs ?? "n/a"}ms, ` +
+          `infer=${timings.serverInferenceMs ?? "n/a"}ms, ` +
+          `post=${timings.serverPostprocessMs ?? "n/a"}ms)`
+      );
 
       setProgress(100);
       setStageIndex(AI_STAGES.length - 1);
 
-      const returnedDetections: DetectionItem[] = data.detections || [];
+      const returnedDetections: DetectionItem[] = Array.isArray(data.detections)
+        ? data.detections
+        : [];
       setDetections(returnedDetections);
 
       if (returnedDetections.length === 0) {
@@ -216,9 +369,13 @@ export const DamageAnalyzer: React.FC<DamageAnalyzerProps> = ({
         });
       } else {
         const summary = data.summary || {};
-        const primaryDefect: string = summary.primaryDefect || returnedDetections[0].damageType;
-        const highestConfidence: number = Number(summary.maxConfidence ?? returnedDetections[0].confidence);
-        const dynamicSeverity: IncidentSeverity = (summary.severity as IncidentSeverity) || "Medium";
+        const primaryDefect: string =
+          summary.primaryDefect || returnedDetections[0].damageType;
+        const highestConfidence: number = Number(
+          summary.maxConfidence ?? returnedDetections[0].confidence
+        );
+        const dynamicSeverity: IncidentSeverity =
+          (summary.severity as IncidentSeverity) || "Medium";
         const defectCounts: Record<string, number> = summary.damageCounts || {};
 
         const rec = getRecommendation(
@@ -242,18 +399,48 @@ export const DamageAnalyzer: React.FC<DamageAnalyzerProps> = ({
           confidence: highestConfidence,
         });
       }
-
-      setIsScanning(false);
     } catch (err) {
-      clearInterval(progressTimer);
+      if (activeControllerRef.current !== controller && abortReasonRef.current === "reset") {
+        return;
+      }
+
+      if (err instanceof Error && err.name === "AbortError") {
+        if (abortReasonRef.current === "reset") {
+          return;
+        }
+        if (abortReasonRef.current === "cancelled") {
+          setError("Analysis cancelled.");
+          setProgress(0);
+          return;
+        }
+        setError(
+          `Request timed out after ${Math.round(REQUEST_TIMEOUT_MS / 1000)}s waiting for ${API_BASE}. ` +
+            `Cloud backends waking from sleep or running on shared CPU may take longer on the first request — click Retry Inference to continue.`
+        );
+        setProgress(0);
+        return;
+      }
+
       console.error("Prediction error:", err);
-      setIsScanning(false);
       setProgress(0);
-      setError(
-        err instanceof Error
-          ? `${err.message}. Ensure the FastAPI backend is online at ${API_BASE}.`
-          : "Unable to connect to the AI backend."
-      );
+
+      const message =
+        err instanceof TypeError
+          ? `Network connection interrupted while communicating with ${API_BASE} (${err.message}). ` +
+            `If the cloud backend is restarting or timed out mid-request, wait a few seconds and retry.`
+          : err instanceof Error
+          ? `${err.message}. Target backend: ${API_BASE}.`
+          : "Unable to connect to the AI backend.";
+
+      setError(message);
+    } finally {
+      window.clearInterval(progressTimer);
+      window.clearInterval(elapsedTimer);
+      window.clearTimeout(timeoutHandle);
+      if (activeControllerRef.current === controller) {
+        activeControllerRef.current = null;
+        setIsScanning(false);
+      }
     }
   };
 
@@ -322,9 +509,16 @@ export const DamageAnalyzer: React.FC<DamageAnalyzerProps> = ({
       {/* Start Analysis Call-to-Action */}
       {!isScanning && !analysisResult && !error && (
         <div className="flex flex-col items-center justify-center py-6 gap-4">
-          <p className="text-xs text-slate-500 dark:text-slate-400">
+          <p className="text-xs text-slate-500 dark:text-slate-400 text-center">
             Image ready for high-resolution neural inspection. Click below to execute inference.
           </p>
+
+          {backendStatus === "waking" && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 text-[11px] font-mono border border-amber-500/20">
+              <Loader2 className="w-3 h-3 animate-spin" />
+              Backend container warming up — first inference may take 1–2 min
+            </span>
+          )}
 
           <button
             type="button"
@@ -340,20 +534,29 @@ export const DamageAnalyzer: React.FC<DamageAnalyzerProps> = ({
       {/* Scanning Progress & Laser Sweep */}
       {isScanning && (
         <div className="flex flex-col gap-5 py-6 px-5 rounded-2xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800">
-          <div className="flex flex-col items-center justify-center gap-3">
+          <div className="flex flex-col items-center justify-center gap-3 text-center">
             <Loader2
               className="w-8 h-8 text-emerald-500 animate-spin"
               aria-hidden="true"
             />
             <span className="text-sm font-mono font-semibold text-slate-800 dark:text-slate-200 tracking-wide">
-              {AI_STAGES[stageIndex]}
+              {elapsedSeconds >= 8
+                ? "Running YOLOv8 inference on backend server..."
+                : AI_STAGES[stageIndex]}
             </span>
+            {elapsedSeconds >= 10 && (
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                Shared cloud CPU or cold-start wakeup in progress ({elapsedSeconds}s elapsed)
+              </span>
+            )}
           </div>
 
           <div className="flex flex-col gap-2">
             <div className="flex justify-between items-center text-xs font-mono text-slate-500 dark:text-slate-400">
               <span>Neural Pipeline Telemetry</span>
-              <span>{Math.round(progress)}%</span>
+              <span>
+                {Math.round(progress)}% &bull; {elapsedSeconds}s
+              </span>
             </div>
 
             <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden border border-slate-200 dark:border-slate-700">
@@ -361,6 +564,16 @@ export const DamageAnalyzer: React.FC<DamageAnalyzerProps> = ({
                 className="h-full bg-emerald-500 transition-all duration-75 rounded-full"
                 style={{ width: `${progress}%` }}
               />
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={handleCancelAnalysis}
+                className="text-[11px] font-mono text-slate-500 hover:text-rose-500 transition-colors cursor-pointer"
+              >
+                Cancel request
+              </button>
             </div>
           </div>
         </div>
@@ -444,7 +657,17 @@ export const DamageAnalyzer: React.FC<DamageAnalyzerProps> = ({
                       <span className="text-slate-400">({optMeta.compressionRatioPct > 0 ? `-${optMeta.compressionRatioPct}%` : '0%'} payload)</span>
                     )}
                   </span>
-                  <span className="text-slate-400">prep: {optMeta.durationMs}ms</span>
+                  <span className="text-slate-400">
+                    prep: {optMeta.durationMs}ms
+                    {timingMeta && (
+                      <>
+                        {" "}&bull; round-trip: {(timingMeta.roundTripMs / 1000).toFixed(2)}s
+                        {timingMeta.serverInferenceMs !== undefined && (
+                          <> (infer: {Math.round(timingMeta.serverInferenceMs)}ms)</>
+                        )}
+                      </>
+                    )}
+                  </span>
                 </div>
               )}
             </div>

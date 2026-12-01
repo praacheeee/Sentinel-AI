@@ -1,5 +1,16 @@
+import gc
 import os
+import threading
+import time
 from pathlib import Path
+
+# Limit thread pools before importing PyTorch/Ultralytics to prevent CPU thrashing
+# and excess OpenMP memory buffers on throttled container runtimes (e.g., 0.1 vCPU / 512 MB RAM).
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("TORCH_NUM_THREADS", "1")
 
 # Set YOLO_CONFIG_DIR before importing ultralytics to prevent AppData permission errors on Windows
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "ai" / ".ultralytics"
@@ -7,20 +18,40 @@ CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 os.environ["YOLO_CONFIG_DIR"] = str(CONFIG_DIR)
 
 from PIL import Image
-from ultralytics import YOLO
 
 MODEL_PATH = Path(__file__).resolve().parents[2] / "ai" / "models" / "best.pt"
 
-print("MODEL PATH:", MODEL_PATH)
-if MODEL_PATH.exists():
-    print("MODEL SIZE:", MODEL_PATH.stat().st_size)
-    model = YOLO(str(MODEL_PATH))
-else:
-    print("WARNING: Model file not found at", MODEL_PATH)
-    model = None
-
 # Sentinel AI - Pothole Detection Service
 # Model A: best.pt (YOLOv8n checkpoint)
+# Note: Model is initialized lazily / via background lifespan warmup so the HTTP server
+# binds $PORT and answers /healthz immediately during container cold starts.
+model = None
+POTHOLE_CLASS_ID = 3
+_model_lock = threading.Lock()
+_inference_lock = threading.Lock()
+_torch_configured = False
+_model_load_error: str | None = None
+_model_warmed = False
+
+
+def _configure_torch_threads() -> None:
+    """Restricts PyTorch intra-op and inter-op threads to avoid container CFS throttling."""
+    global _torch_configured
+    if _torch_configured:
+        return
+    try:
+        import torch
+
+        torch.set_num_threads(1)
+        try:
+            torch.set_num_interop_threads(1)
+        except RuntimeError:
+            # Already initialized by an earlier PyTorch operation
+            pass
+    except Exception as exc:
+        print(f"WARNING: Failed to configure torch thread limits: {exc}")
+    finally:
+        _torch_configured = True
 
 
 def validate_pothole_class(yolo_model) -> int:
@@ -49,8 +80,80 @@ def validate_pothole_class(yolo_model) -> int:
     return pothole_id
 
 
-# Dynamically resolve and validate class ID at service initialization
-POTHOLE_CLASS_ID = validate_pothole_class(model) if model is not None else 3
+def get_model():
+    """
+    Thread-safe singleton loader for the YOLOv8n checkpoint.
+    Ensures the model and class validation are loaded at most once across requests.
+    """
+    global model, POTHOLE_CLASS_ID, _model_load_error
+
+    if model is not None:
+        return model
+
+    with _model_lock:
+        if model is not None:
+            return model
+
+        if not MODEL_PATH.exists():
+            _model_load_error = f"YOLO model file not found at {MODEL_PATH}"
+            raise RuntimeError(_model_load_error)
+
+        t0 = time.perf_counter()
+        _configure_torch_threads()
+        from ultralytics import YOLO
+
+        print("MODEL PATH:", MODEL_PATH)
+        print("MODEL SIZE:", MODEL_PATH.stat().st_size)
+
+        loaded = YOLO(str(MODEL_PATH))
+        POTHOLE_CLASS_ID = validate_pothole_class(loaded)
+
+        # Fuse Conv2d+BatchNorm2d layers upfront so the first user inference does not pay fusion cost
+        try:
+            loaded.fuse()
+        except Exception as fuse_exc:
+            print(f"WARNING: Model fuse skipped: {fuse_exc}")
+
+        model = loaded
+        _model_load_error = None
+        print(f"Model ready in {time.perf_counter() - t0:.2f}s")
+        return model
+
+
+def warmup_model() -> None:
+    """Background warmup hook invoked at FastAPI startup."""
+    global _model_warmed
+    try:
+        active_model = get_model()
+        # Run a lightweight dummy pass so Ultralytics initializes DetectionPredictor
+        # and caches PyTorch CPU kernels before the first user upload arrives.
+        with _inference_lock:
+            dummy = Image.new("RGB", (64, 64))
+            active_model.predict(
+                source=dummy,
+                conf=0.10,
+                iou=0.45,
+                classes=[POTHOLE_CLASS_ID],
+                verbose=False,
+            )
+        _model_warmed = True
+        gc.collect()
+    except Exception as exc:
+        print(f"WARNING: Background model warmup failed: {exc}")
+
+
+def is_model_ready() -> bool:
+    """Returns True once the singleton YOLO model has been loaded and warmed up."""
+    return model is not None and _model_warmed
+
+
+def get_model_status() -> dict:
+    """Returns lightweight readiness metadata for health diagnostics."""
+    return {
+        "modelReady": is_model_ready(),
+        "potholeClassId": POTHOLE_CLASS_ID,
+        "error": _model_load_error,
+    }
 
 
 def boxes_overlap(b1, b2, iou_thresh: float = 0.20, io_min_thresh: float = 0.35) -> bool:
@@ -220,21 +323,30 @@ def detect_damage(image: Image.Image, conf: float = 0.10, iou: float = 0.45):
     """
     Runs YOLO inference strictly filtered to Potholes (classes=[POTHOLE_CLASS_ID]).
     Preserves raw YOLO confidence values without artificial transformations.
+    Serializes inference via _inference_lock to prevent concurrent OOM spikes on
+    memory-constrained containers while keeping the async event loop unblocked.
     """
-    if model is None:
+    active_model = get_model()
+    if active_model is None:
         raise RuntimeError(f"YOLO model not loaded. Model path {MODEL_PATH} not found.")
 
     img_width, img_height = image.size
 
-    # Filter inference strictly to validated Pothole class
-    results = model.predict(
-        source=image,
-        conf=conf,
-        iou=iou,
-        classes=[POTHOLE_CLASS_ID],
-        verbose=False
-    )
+    # Serialize PyTorch/YOLO inference to protect 512 MB memory limits under concurrency
+    global _model_warmed
+    t_inf_start = time.perf_counter()
+    with _inference_lock:
+        results = active_model.predict(
+            source=image,
+            conf=conf,
+            iou=iou,
+            classes=[POTHOLE_CLASS_ID],
+            verbose=False
+        )
+        _model_warmed = True
+    inference_ms = round((time.perf_counter() - t_inf_start) * 1000, 1)
 
+    t_post_start = time.perf_counter()
     detections = []
     damage_counts = {}
 
@@ -249,7 +361,7 @@ def detect_damage(image: Image.Image, conf: float = 0.10, iou: float = 0.45):
                 continue
 
             raw_confidence = float(boxes.conf[i])
-            raw_name = model.names[class_id]
+            raw_name = active_model.names[class_id]
             clean_name = "Pothole"
 
             x1, y1, x2, y2 = [float(v) for v in boxes.xyxy[i].tolist()]
@@ -291,10 +403,18 @@ def detect_damage(image: Image.Image, conf: float = 0.10, iou: float = 0.45):
     primary_defect = "Pothole" if detections else "No potholes detected"
     severity = compute_severity(detections, max_confidence)
     distinct_clusters = len(cluster_detections(detections))
+    postprocess_ms = round((time.perf_counter() - t_post_start) * 1000, 1)
+
+    # Promptly release references to Ultralytics Results wrapper
+    del results
 
     return {
         "detections": detections,
         "count": len(detections),
+        "timings": {
+            "inferenceMs": inference_ms,
+            "postprocessMs": postprocess_ms,
+        },
         "summary": {
             "primaryDefect": primary_defect,
             "maxConfidence": max_confidence,
