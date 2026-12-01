@@ -88,9 +88,35 @@ const getRecommendation = (
   return `Schedule prompt maintenance for identified ${damageType.toLowerCase()} to restore roadway serviceability.`;
 };
 
-const API_BASE =
-  (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, "") ||
-  "http://127.0.0.1:8000";
+const PRODUCTION_API_URL = "https://sentinel-ai-apxt.onrender.com";
+const LOCAL_DEV_API_URL = "http://127.0.0.1:8000";
+
+function resolveApiBaseUrl(): string {
+  const raw = (import.meta.env.VITE_API_URL as string | undefined)
+    ?.trim()
+    .replace(/\/+$/, "");
+
+  if (raw) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.hostname.startsWith("sentinel-ai-8rqp.")) {
+        console.warn(
+          `[Sentinel AI Config] VITE_API_URL points to retired backend; using ${PRODUCTION_API_URL}.`
+        );
+        return PRODUCTION_API_URL;
+      }
+      return raw;
+    } catch {
+      console.warn(
+        `[Sentinel AI Config] Invalid VITE_API_URL (${raw}); falling back to default.`
+      );
+    }
+  }
+
+  return import.meta.env.PROD ? PRODUCTION_API_URL : LOCAL_DEV_API_URL;
+}
+
+const API_BASE = resolveApiBaseUrl();
 
 const REQUEST_TIMEOUT_MS = 180_000;
 const HEALTH_CHECK_TIMEOUT_MS = 15_000;
